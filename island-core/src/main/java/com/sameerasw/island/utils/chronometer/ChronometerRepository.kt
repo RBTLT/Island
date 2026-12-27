@@ -164,8 +164,11 @@ object ChronometerRepository {
     private const val MOTO_RECORDER_CHANNEL = "screen_recording"
     const val SAMSUNG_CAPTURE_PACKAGE = "com.samsung.android.app.smartcapture"
     private const val SAMSUNG_RECORDER_CHANNEL = "CHANNEL_ID_RECORDING_SCREEN"
+    const val VIVO_SCREENSHOT_PACKAGE = "com.vivo.smartshot"
+    private const val VIVO_SCREENSHOT_CHANNEL = "SmartShotFunc"
     private const val CLOCK_RESYNC_MS = 2_000L
     private const val DESKCLOCK_PACKAGE = "com.google.android.deskclock"
+    private val VIVO_RECORDER_VIEW_IDS = setOf("record_icon", "pause_record", "stop_record")
 
     private fun isRecorderSession(sbn: StatusBarNotification): Boolean =
         sbn.packageName == RECORDER_PACKAGE && sbn.notification.channelId == RECORDER_CHANNEL && sbn.isOngoing
@@ -178,8 +181,13 @@ object ChronometerRepository {
     private fun isSamsungScreenRecorder(sbn: StatusBarNotification): Boolean =
         sbn.packageName == SAMSUNG_CAPTURE_PACKAGE && sbn.notification.channelId == SAMSUNG_RECORDER_CHANNEL && sbn.isOngoing
 
+    @Suppress("DEPRECATION")
+    private fun isVivoScreenRecorder(sbn: StatusBarNotification): Boolean =
+        sbn.packageName == VIVO_SCREENSHOT_PACKAGE && sbn.notification.channelId == VIVO_SCREENSHOT_CHANNEL &&
+            sbn.isOngoing && (sbn.notification.bigContentView ?: sbn.notification.contentView) != null
+
     fun isRecorder(sbn: StatusBarNotification): Boolean =
-        isRecorderSession(sbn) || isMotoScreenRecorder(sbn) || isSamsungScreenRecorder(sbn)
+        isRecorderSession(sbn) || isMotoScreenRecorder(sbn) || isSamsungScreenRecorder(sbn) || isVivoScreenRecorder(sbn)
 
     @Suppress("DEPRECATION")
     private fun isDeskClockCustom(sbn: StatusBarNotification): Boolean =
@@ -227,6 +235,7 @@ object ChronometerRepository {
         val metric = timeMetric(extras)
         val motoRecorder = isMotoScreenRecorder(sbn)
         val samsungRecorder = isSamsungScreenRecorder(sbn)
+        val vivoRecorder = isVivoScreenRecorder(sbn)
         val recorder = isRecorder(sbn)
         val now = System.currentTimeMillis()
         val running: Boolean
@@ -236,21 +245,39 @@ object ChronometerRepository {
         val samsung = samsungChronometer(n)
         val custom = if (samsung == null && (recorder || deskClock || n.actions.isNullOrEmpty())) inflateCustom(context, n) else null
         val clock = (samsung?.let { inflate(context, it) } ?: custom)?.let { findChronometer(it) }
+        val vivoTimeText = if (vivoRecorder && clock == null) custom?.let { findViewByEntryName(it, "tv_time") as? TextView }?.text else null
+        val vivoClockMs = parseClockText(vivoTimeText)
+        if (vivoRecorder && custom != null && clock == null && vivoClockMs == null && !hasAnyViewId(custom, VIVO_RECORDER_VIEW_IDS)) {
+            remove(sbn.key)
+            return
+        }
         if ((deskClock || samsung != null) && clock == null) {
             remove(sbn.key)
             return
         }
-        if (recorder && clock != null) {
-            // The custom view's Chronometer is the real counter; `when` is reset on every pause/resume repost.
-            val elapsed = (SystemClock.elapsedRealtime() - clock.base).coerceAtLeast(0L)
-            running = custom?.let { hasResumeButton(it) } != true
+        if (recorder && (clock != null || vivoClockMs != null)) {
+            // The custom view's Chronometer (or tv_time text on Vivo) is the real counter; `when` is reset on reposts.
+            val elapsed = clock?.let { (SystemClock.elapsedRealtime() - it.base).coerceAtLeast(0L) } ?: vivoClockMs ?: 0L
+            running = if (vivoRecorder) {
+                val pauseLabel = custom?.let { findViewByEntryName(it, "pause_record") }?.let { v ->
+                    v.contentDescription?.toString() ?: (v as? TextView)?.text?.toString()
+                }
+                val actionLabels = n.actions.orEmpty().mapNotNull { it.title?.toString() }
+                val titleText = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+                    ?: custom?.let { customViewTitle(it) }
+                !isVivoRecorderPaused(pauseLabel, actionLabels, titleText, previous?.running ?: true)
+            } else {
+                custom?.let { hasResumeButton(it) } != true
+            }
             countDown = false
             base = now - elapsed
-            frozen = when {
-                running -> 0L
-                previous?.running == true -> previous.displayMillis(now)
-                else -> elapsed
-            }
+            frozen = recorderFrozenMillis(
+                running = running,
+                previousRunning = previous?.running,
+                previousFrozenMillis = previous?.frozenMillis ?: 0L,
+                previousDisplayMillis = previous?.displayMillis(now) ?: 0L,
+                elapsedMillis = elapsed,
+            )
         } else if ((deskClock || samsung != null) && clock != null) {
             val delta = clock.base - SystemClock.elapsedRealtime()
             running = if (samsung != null) {
@@ -339,6 +366,7 @@ object ChronometerRepository {
                 when {
                     samsungRecorder -> listOfNotNull(n.contentIntent?.let { ChronometerAction(context.getString(R.string.action_stop), it) })
                     custom == null -> emptyList()
+                    vivoRecorder -> vivoRecorderActions(context, custom, running)
                     motoRecorder -> motoRecorderActions(context, custom, running)
                     else -> customViewActions(custom)
                 }
@@ -370,6 +398,53 @@ object ChronometerRepository {
 
     private val RESUME_WORDS = listOf("resume", "continue", "play")
 
+    internal fun isVivoRecorderPaused(
+        pauseLabel: String?,
+        actionLabels: List<String>,
+        title: String?,
+        previousRunning: Boolean,
+    ): Boolean {
+        val label = pauseLabel?.trim()?.lowercase().orEmpty()
+        if (label.isNotEmpty()) {
+            if (RESUME_WORDS.any { label.contains(it) }) return true
+            if (label.contains("pause")) return false
+        }
+        val lowerTitle = title?.trim()?.lowercase().orEmpty()
+        if (lowerTitle.contains("paused")) return true
+        val lowerActions = actionLabels.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val resume = lowerActions.any { l -> RESUME_WORDS.any { l.contains(it) } }
+        val pause = lowerActions.any { it.contains("pause") }
+        if (resume && !pause) return true
+        if (pause && !resume) return false
+        // In non-English locales, don't infer running from the fixed `pause_record` view ID.
+        return !previousRunning
+    }
+
+    internal fun recorderFrozenMillis(
+        running: Boolean,
+        previousRunning: Boolean?,
+        previousFrozenMillis: Long,
+        previousDisplayMillis: Long,
+        elapsedMillis: Long,
+    ): Long = when {
+        running -> 0L
+        previousRunning == false -> previousFrozenMillis
+        previousRunning == true -> previousDisplayMillis
+        else -> elapsedMillis
+    }
+
+    private fun findViewByEntryName(root: View, target: String): View? {
+        if (root.id != View.NO_ID && runCatching { root.resources.getResourceEntryName(root.id) }.getOrNull() == target) return root
+        if (root is ViewGroup) for (i in 0 until root.childCount) findViewByEntryName(root.getChildAt(i), target)?.let { return it }
+        return null
+    }
+
+    private fun hasAnyViewId(root: View, targets: Set<String>): Boolean {
+        if (root.id != View.NO_ID && runCatching { root.resources.getResourceEntryName(root.id) }.getOrNull() in targets) return true
+        if (root is ViewGroup) for (i in 0 until root.childCount) if (hasAnyViewId(root.getChildAt(i), targets)) return true
+        return false
+    }
+
     private fun hasResumeButton(root: View): Boolean {
         val names = ArrayList<String>()
         fun walk(v: View) {
@@ -399,7 +474,7 @@ object ChronometerRepository {
                 val text = v.text?.toString()?.trim()?.takeIf { it.isNotBlank() }
                 if (text != null) {
                     val entry = if (v.id != View.NO_ID) runCatching { v.resources.getResourceEntryName(v.id) }.getOrNull()?.lowercase() else null
-                    if (entry == "state" || entry == "title") return text
+                    if (entry == "state" || entry == "title" || entry == "tv_title") return text
                     if (fallback == null) fallback = text
                 }
             }
@@ -425,11 +500,31 @@ object ChronometerRepository {
         return found.distinctBy { it.title }
     }
 
-    private fun motoRecorderActions(context: Context, root: View, running: Boolean): List<ChronometerAction> {
-        val titles = mapOf(
-            "pause_resume_button" to if (running) R.string.location_reached_pause else R.string.location_reached_resume,
-            "stop_button" to R.string.action_stop,
+    private fun motoRecorderActions(context: Context, root: View, running: Boolean): List<ChronometerAction> =
+        recorderActionsById(
+            context,
+            root,
+            mapOf(
+                "pause_resume_button" to if (running) R.string.location_reached_pause else R.string.location_reached_resume,
+                "stop_button" to R.string.action_stop,
+            ),
         )
+
+    private fun vivoRecorderActions(context: Context, root: View, running: Boolean): List<ChronometerAction> =
+        recorderActionsById(
+            context,
+            root,
+            mapOf(
+                "pause_record" to if (running) R.string.location_reached_pause else R.string.location_reached_resume,
+                "stop_record" to R.string.action_stop,
+            ),
+        )
+
+    private fun recorderActionsById(
+        context: Context,
+        root: View,
+        titles: Map<String, Int>,
+    ): List<ChronometerAction> {
         val found = ArrayList<ChronometerAction>()
         fun walk(v: View) {
             if (v.id != View.NO_ID && v.hasOnClickListeners() && v.visibility == View.VISIBLE) {
