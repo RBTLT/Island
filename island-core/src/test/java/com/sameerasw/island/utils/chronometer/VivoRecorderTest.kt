@@ -27,21 +27,45 @@ class VivoRecorderTest {
     }
 
     @Test
-    fun nonEnglishLabelPreservesPreviousPausedState() {
+    fun nonEnglishLabelChangeTogglesStateAndUnchangedLabelKeepsState() {
+        // Recording -> Paused: label changes from 暂停 to 继续 while previousRunning is true.
+        assertTrue(
+            ChronometerRepository.isVivoRecorderPaused(
+                pauseLabel = "继续",
+                actionLabels = emptyList(),
+                title = "屏幕录制",
+                previousRunning = true,
+                previousPauseLabel = "暂停",
+            ),
+        )
+        // Paused -> Resumed: label changes from 继续 to 暂停 while previousRunning is false.
+        assertFalse(
+            ChronometerRepository.isVivoRecorderPaused(
+                pauseLabel = "暂停",
+                actionLabels = emptyList(),
+                title = "屏幕录制",
+                previousRunning = false,
+                previousPauseLabel = "继续",
+            ),
+        )
+        // Unchanged repost while paused keeps paused state.
         assertTrue(
             ChronometerRepository.isVivoRecorderPaused(
                 pauseLabel = "继续",
                 actionLabels = emptyList(),
                 title = "屏幕录制",
                 previousRunning = false,
+                previousPauseLabel = "继续",
             ),
         )
+        // Unchanged repost while running keeps running state.
         assertFalse(
             ChronometerRepository.isVivoRecorderPaused(
                 pauseLabel = "暂停",
                 actionLabels = emptyList(),
                 title = "屏幕录制",
                 previousRunning = true,
+                previousPauseLabel = "暂停",
             ),
         )
     }
