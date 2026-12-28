@@ -63,6 +63,7 @@ data class ChronometerEntry(
     val timers: List<ChronometerTimer> = emptyList(),
     val fromGroup: Boolean = false,
     val ringing: Boolean = false,
+    val pauseLabel: String? = null,
 ) {
     fun split(): List<ChronometerEntry> =
         if (timers.isEmpty()) {
@@ -245,9 +246,14 @@ object ChronometerRepository {
         val samsung = samsungChronometer(n)
         val custom = if (samsung == null && (recorder || deskClock || n.actions.isNullOrEmpty())) inflateCustom(context, n) else null
         val clock = (samsung?.let { inflate(context, it) } ?: custom)?.let { findChronometer(it) }
-        val vivoTimeText = if (vivoRecorder && clock == null) custom?.let { findViewByEntryName(it, "tv_time") as? TextView }?.text else null
-        val vivoClockMs = parseClockText(vivoTimeText)
-        if (vivoRecorder && custom != null && clock == null && vivoClockMs == null && !hasAnyViewId(custom, VIVO_RECORDER_VIEW_IDS)) {
+        val vivoPauseLabel = if (vivoRecorder) {
+            custom?.let { findViewByEntryName(it, "pause_record") }?.let { v ->
+                v.contentDescription?.toString() ?: (v as? TextView)?.text?.toString()
+            }?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        if (vivoRecorder && custom != null && clock == null && !hasAnyViewId(custom, VIVO_RECORDER_VIEW_IDS)) {
             remove(sbn.key)
             return
         }
@@ -255,17 +261,20 @@ object ChronometerRepository {
             remove(sbn.key)
             return
         }
-        if (recorder && (clock != null || vivoClockMs != null)) {
-            // The custom view's Chronometer (or tv_time text on Vivo) is the real counter; `when` is reset on reposts.
-            val elapsed = clock?.let { (SystemClock.elapsedRealtime() - it.base).coerceAtLeast(0L) } ?: vivoClockMs ?: 0L
+        if (recorder && clock != null) {
+            // The custom view's Chronometer is the real counter; `when` is reset on every pause/resume repost.
+            val elapsed = (SystemClock.elapsedRealtime() - clock.base).coerceAtLeast(0L)
             running = if (vivoRecorder) {
-                val pauseLabel = custom?.let { findViewByEntryName(it, "pause_record") }?.let { v ->
-                    v.contentDescription?.toString() ?: (v as? TextView)?.text?.toString()
-                }
                 val actionLabels = n.actions.orEmpty().mapNotNull { it.title?.toString() }
                 val titleText = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
                     ?: custom?.let { customViewTitle(it) }
-                !isVivoRecorderPaused(pauseLabel, actionLabels, titleText, previous?.running ?: true)
+                !isVivoRecorderPaused(
+                    pauseLabel = vivoPauseLabel,
+                    actionLabels = actionLabels,
+                    title = titleText,
+                    previousRunning = previous?.running ?: true,
+                    previousPauseLabel = previous?.pauseLabel,
+                )
             } else {
                 custom?.let { hasResumeButton(it) } != true
             }
@@ -375,6 +384,7 @@ object ChronometerRepository {
             postedAt = sbn.postTime,
             timers = timers.takeIf { it.size > 1 }.orEmpty(),
             ringing = n.category == Notification.CATEGORY_ALARM && countDown && running && base <= now + RINGING_SLACK_MS,
+            pauseLabel = if (vivoRecorder) vivoPauseLabel ?: previous?.pauseLabel else null,
         )
         publish()
     }
@@ -403,8 +413,10 @@ object ChronometerRepository {
         actionLabels: List<String>,
         title: String?,
         previousRunning: Boolean,
+        previousPauseLabel: String? = null,
     ): Boolean {
         val label = pauseLabel?.trim()?.lowercase().orEmpty()
+        val prevLabel = previousPauseLabel?.trim()?.lowercase().orEmpty()
         if (label.isNotEmpty()) {
             if (RESUME_WORDS.any { label.contains(it) }) return true
             if (label.contains("pause")) return false
@@ -416,7 +428,8 @@ object ChronometerRepository {
         val pause = lowerActions.any { it.contains("pause") }
         if (resume && !pause) return true
         if (pause && !resume) return false
-        // In non-English locales, don't infer running from the fixed `pause_record` view ID.
+        // In non-English locales, a changed pause_record label means the recording state toggled.
+        if (label.isNotEmpty() && prevLabel.isNotEmpty() && label != prevLabel) return previousRunning
         return !previousRunning
     }
 
